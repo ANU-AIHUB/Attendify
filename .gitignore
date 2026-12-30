@@ -29,3 +29,12 @@ local.properties
 # Build Files
 build/
 app/build/
+# Face Recognition Data
+embeddings/
+profile_image/
+backend/captured_face.jpg
+backend/trainer.yml
+backend/label_mapping.csv
+
+# Runtime and temporary files
+*.log
