@@ -1090,30 +1090,14 @@ def upload_face():
 
         if duplicate:
 
-            # Delete uploaded image
+            # Reject duplicate face without deleting student account
             if os.path.exists(image_path):
                 os.remove(image_path)
-
-            # Delete dataset folder
-            if os.path.exists(save_dir):
-                shutil.rmtree(save_dir)
-
-            # Delete student record
-            conn = get_db_connection()
-            cursor = conn.cursor()
-
-            cursor.execute(
-                "DELETE FROM students WHERE student_id = ?",
-                (student_id,)
-            )
-
-            conn.commit()
-            conn.close()
 
             return jsonify({
                 "success": False,
                 "message": f"This face is already registered with Student ID {existing_student}"
-            }), 409    
+            }), 409 
 
         conn = get_db_connection()
         cursor = conn.cursor()
