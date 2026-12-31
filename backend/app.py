@@ -3,7 +3,6 @@ print("ATTENDIFY APP STARTED")
 import csv
 from email.mime import image
 from fileinput import filename
-from multiprocessing.reduction import duplicate
 import os
 import sqlite3
 from datetime import datetime
