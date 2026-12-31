@@ -272,50 +272,6 @@ def get_subject_attendance(subject):
     }
 
 
-@app.route("/add-student", methods=["POST"])
-def add_student():
-    data = request.get_json(silent=True) or {}
-    student_id = data.get("student_id")
-    name = data.get("name")
-
-    if not student_id or not name:
-        return {"success": False, "message": "student_id and name are required"}, 400
-
-    conn = get_db_connection()
-    cursor = conn.cursor()
-
-    cursor.execute(
-        """
-        INSERT INTO students (student_id, name)
-        VALUES (?, ?)
-        """,
-        (student_id, name)
-    )
-
-    conn.commit()
-    conn.close()
-
-    return {"success": True, "message": "Student added successfully"}
-
-
-@app.route("/add-student-test")
-def add_student_test():
-    conn = get_db_connection()
-    cursor = conn.cursor()
-
-    cursor.execute(
-        """
-        INSERT OR IGNORE INTO students (student_id, name)
-        VALUES (?, ?)
-        """,
-        ("0112AL231017", "Test Student")
-    )
-
-    conn.commit()
-    conn.close()
-    return {"success": True, "message": "Student added successfully"}
-
-
 @app.route("/login/<student_id>/<password>")
 def login(student_id, password):
     conn = get_db_connection()
