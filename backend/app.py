@@ -246,7 +246,7 @@ def get_subject_attendance(subject):
 
     cursor.execute(
         """
-        SELECT students.name, attendance.date, attendance.time
+        SELECT students.full_name, attendance.date, attendance.time
         FROM attendance
         JOIN lectures
         ON attendance.lecture_id = lectures.id
