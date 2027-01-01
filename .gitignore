@@ -38,3 +38,8 @@ backend/label_mapping.csv
 
 # Runtime and temporary files
 *.log
+
+# Generated attendance reports
+backend/attendance_report.csv
+backend/*_attendance_report.csv
+backend/attendify_backup_before_testing.db

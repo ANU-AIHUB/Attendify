@@ -7,3 +7,4 @@ tensorflow==2.21.0
 tf-keras==2.21.0
 retina-face==0.0.18
 gunicorn==26.0.0
+itsdangerous==2.2.0

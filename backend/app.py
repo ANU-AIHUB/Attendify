@@ -1,46 +1,187 @@
-print("ATTENDIFY APP STARTED")
-
 import csv
-from email.mime import image
-from fileinput import filename
+import hashlib
+import hmac
+import logging
 import os
+import re
 import sqlite3
-from datetime import datetime
-from pathlib import Path
-from math import radians, sin, cos, sqrt, atan2
-import cv2
-from flask import Flask, jsonify, request
-from pathlib import Path
 import subprocess
-from deepface import DeepFace
+import sys
+import threading
+import time
+from datetime import datetime
+from functools import wraps
+from math import radians, sin, cos, sqrt, atan2
 import json
 import numpy as np
+from pathlib import Path
+from uuid import uuid4
+
+SECRET_KEY = os.environ.get("ATTENDIFY_SECRET_KEY", "")
+if len(SECRET_KEY) < 32:
+    raise RuntimeError(
+        "Set ATTENDIFY_SECRET_KEY to a random secret of at least 32 characters."
+    )
+
+import cv2
+from deepface import DeepFace
+from flask import Flask, g, jsonify, request
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from scipy.spatial.distance import cosine
-from werkzeug.utils import secure_filename
-import numpy as np
-import shutil
+from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.exceptions import HTTPException
 
 
 app = Flask(__name__)
-LABEL_MAPPING_PATH = Path("backend/label_mapping.csv")
+app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024
+logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent
-DATABASE_PATH = BASE_DIR / "attendify.db"
+DATABASE_PATH = Path(
+    os.environ.get("ATTENDIFY_DATABASE_PATH", str(BASE_DIR / "attendify.db"))
+).resolve()
+LABEL_MAPPING_PATH = BASE_DIR / "label_mapping.csv"
 CASCADE_PATH = BASE_DIR / "models" / "haarcascade_frontalface_default.xml"
 TRAINER_PATH = BASE_DIR / "trainer.yml"
 CAPTURED_FACE_PATH = BASE_DIR / "captured_face.jpg"
-DEFAULT_STUDENT_ID = "0112AL231016"
+DATA_DIR = Path(
+    os.environ.get("ATTENDIFY_DATA_DIR", str(BASE_DIR.parent))
+).resolve()
+DATASET_PATH = DATA_DIR / "dataset"
+PROFILE_IMAGE_PATH = DATA_DIR / "profile_image"
+TOKEN_MAX_AGE_SECONDS = 12 * 60 * 60
+TOKEN_SALT = "attendify-access-token-v1"
 TIME_INPUT_FORMATS = (
     "%H:%M",
     "%H:%M:%S",
     "%I:%M %p",
     "%I:%M:%S %p",
 )
+ATTENDANCE_CODE_PERIOD_SECONDS = 30
+ATTENDANCE_CODE_MAX_FAILED_ATTEMPTS = 5
+ATTENDANCE_CODE_ATTEMPT_WINDOW_SECONDS = 60
+attendance_code_attempts = {}
+attendance_code_attempt_lock = threading.Lock()
 
 
 def get_db_connection():
     conn = sqlite3.connect(DATABASE_PATH)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def get_token_serializer():
+    return URLSafeTimedSerializer(SECRET_KEY, salt=TOKEN_SALT)
+
+
+def create_access_token(role, subject):
+    serializer = get_token_serializer()
+    if serializer is None:
+        return None
+    return serializer.dumps({"role": role, "sub": subject})
+
+
+def require_auth(*allowed_roles):
+    def decorator(view):
+        @wraps(view)
+        def wrapped(*args, **kwargs):
+            serializer = get_token_serializer()
+            if serializer is None:
+                return {
+                    "success": False,
+                    "message": "Authentication is not configured."
+                }, 503
+
+            authorization = request.headers.get("Authorization", "")
+            scheme, _, token = authorization.partition(" ")
+            if scheme.lower() != "bearer" or not token:
+                return {
+                    "success": False,
+                    "message": "Authentication required."
+                }, 401
+
+            try:
+                identity = serializer.loads(
+                    token,
+                    max_age=TOKEN_MAX_AGE_SECONDS
+                )
+            except (BadSignature, SignatureExpired):
+                return {
+                    "success": False,
+                    "message": "Invalid or expired authentication token."
+                }, 401
+
+            if (
+                not isinstance(identity, dict)
+                or not isinstance(identity.get("sub"), str)
+                or identity.get("role") not in ("student", "faculty")
+            ):
+                return {
+                    "success": False,
+                    "message": "Invalid authentication token."
+                }, 401
+
+            if allowed_roles and identity["role"] not in allowed_roles:
+                return {
+                    "success": False,
+                    "message": "You are not authorized to access this resource."
+                }, 403
+
+            g.current_user = identity
+            return view(*args, **kwargs)
+
+        return wrapped
+
+    return decorator
+
+
+def get_json_object():
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else None
+
+
+def clean_text(value):
+    return value.strip() if isinstance(value, str) else ""
+
+
+def is_password_hash(value):
+    return isinstance(value, str) and value.startswith(("scrypt:", "pbkdf2:"))
+
+
+def verify_password_and_upgrade(conn, table, id_column, account_id, stored, password):
+    if is_password_hash(stored):
+        try:
+            return check_password_hash(stored, password)
+        except ValueError:
+            return False
+
+    if not isinstance(stored, str) or not hmac.compare_digest(
+        stored.encode("utf-8"),
+        password.encode("utf-8")
+    ):
+        return False
+
+    conn.execute(
+        f"UPDATE {table} SET password = ? WHERE {id_column} = ? AND password = ?",
+        (generate_password_hash(password), account_id, stored)
+    )
+    conn.commit()
+    return True
+
+
+def valid_new_password(password):
+    return isinstance(password, str) and len(password) >= 12
+
+
+def student_owns_path(student_id):
+    return g.current_user["role"] == "student" and (
+        student_id.strip().upper() == g.current_user["sub"]
+    )
+
+
+def faculty_owns_path(faculty_id):
+    return g.current_user["role"] == "faculty" and (
+        faculty_id.strip().upper() == g.current_user["sub"]
+    )
 
 
 def ensure_column(cursor, table_name, column_name, column_definition):
@@ -83,6 +224,96 @@ def calculate_distance(lat1, lon1, lat2, lon2):
 
     return R * c
 
+
+def load_student_registration_codes():
+    raw_codes = os.environ.get("ATTENDIFY_STUDENT_REGISTRATION_CODES", "")
+    if not raw_codes:
+        return None
+
+    try:
+        codes = json.loads(raw_codes)
+    except json.JSONDecodeError:
+        logger.error("Student registration codes are not valid JSON.")
+        return None
+
+    if not isinstance(codes, dict) or not codes:
+        logger.error("Student registration codes must be a non-empty JSON object.")
+        return None
+
+    normalized_codes = {}
+    for student_id, code in codes.items():
+        if (
+            not isinstance(student_id, str)
+            or not re.fullmatch(r"[A-Z0-9._-]{3,32}", student_id.upper())
+            or not isinstance(code, str)
+            or len(code) < 32
+        ):
+            logger.error("Student registration code configuration is invalid.")
+            return None
+        normalized_codes[student_id.upper()] = code
+
+    return normalized_codes
+
+
+def create_attendance_code(lecture_id, step=None):
+    if step is None:
+        step = int(time.time()) // ATTENDANCE_CODE_PERIOD_SECONDS
+    message = f"{lecture_id}:{step}".encode("utf-8")
+    digest = hmac.new(
+        SECRET_KEY.encode("utf-8"),
+        message,
+        hashlib.sha256
+    ).digest()
+    return f"{int.from_bytes(digest[:4], 'big') % 100_000_000:08d}"
+
+
+def verify_attendance_code(lecture_id, supplied_code):
+    if not isinstance(supplied_code, str) or not re.fullmatch(
+        r"\d{8}",
+        supplied_code
+    ):
+        return False
+
+    current_step = int(time.time()) // ATTENDANCE_CODE_PERIOD_SECONDS
+    return any(
+        hmac.compare_digest(
+            create_attendance_code(lecture_id, current_step - offset),
+            supplied_code
+        )
+        for offset in (0, 1)
+    )
+
+
+def verify_student_attendance_code(student_id, lecture_id, supplied_code):
+    key = (student_id, lecture_id)
+    now = time.monotonic()
+    with attendance_code_attempt_lock:
+        expired_keys = [
+            attempt_key
+            for attempt_key, (window_started, _) in attendance_code_attempts.items()
+            if now - window_started >= ATTENDANCE_CODE_ATTEMPT_WINDOW_SECONDS
+        ]
+        for attempt_key in expired_keys:
+            del attendance_code_attempts[attempt_key]
+
+        window_started, failed_attempts = attendance_code_attempts.get(
+            key,
+            (now, 0)
+        )
+        if failed_attempts >= ATTENDANCE_CODE_MAX_FAILED_ATTEMPTS:
+            return False
+
+        if verify_attendance_code(lecture_id, supplied_code):
+            attendance_code_attempts.pop(key, None)
+            return True
+
+        attendance_code_attempts[key] = (
+            window_started,
+            failed_attempts + 1
+        )
+        return False
+
+
 def normalize_lecture_times(conn):
     cursor = conn.cursor()
     cursor.execute(
@@ -118,45 +349,51 @@ def initialize_database():
     conn = get_db_connection()
     cursor = conn.cursor()
 
+    # STUDENTS TABLE
     cursor.execute("""
-    CREATE TABLE IF NOT EXISTS students (
-        student_id TEXT PRIMARY KEY,
-        full_name TEXT NOT NULL,
-        branch TEXT NOT NULL,
-        semester INTEGER NOT NULL,
-        section TEXT NOT NULL,
-        email TEXT,
-        mobile TEXT,
-        password TEXT NOT NULL
-    )
+        CREATE TABLE IF NOT EXISTS students (
+            student_id TEXT PRIMARY KEY,
+            full_name TEXT NOT NULL,
+            branch TEXT NOT NULL,
+            semester INTEGER NOT NULL,
+            section TEXT NOT NULL,
+            email TEXT,
+            mobile TEXT,
+            password TEXT NOT NULL,
+            profile_image TEXT
+        )
     """)
 
-    cursor.execute(
-        """
+    # FACULTY TABLE
+    cursor.execute("""
         CREATE TABLE IF NOT EXISTS faculty (
             faculty_id TEXT PRIMARY KEY,
             name TEXT,
             password TEXT
         )
-        """
-    )
+    """)
 
-    cursor.execute(
-        """
+    # LECTURES TABLE
+    cursor.execute("""
         CREATE TABLE IF NOT EXISTS lectures (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             subject TEXT,
+            subject_code TEXT,
             start_time TEXT,
             end_time TEXT,
             faculty_id TEXT,
             latitude REAL,
-            longitude REAL
+            longitude REAL,
+            radius REAL DEFAULT 50,
+            branch TEXT,
+            semester INTEGER,
+            section TEXT,
+            lecture_date TEXT
         )
-        """
-    )
+    """)
 
-    cursor.execute(
-        """
+    # ATTENDANCE TABLE
+    cursor.execute("""
         CREATE TABLE IF NOT EXISTS attendance (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             student_id TEXT,
@@ -164,19 +401,31 @@ def initialize_database():
             date TEXT,
             time TEXT
         )
-        """
-    )
+    """)
 
+    # FACE EMBEDDINGS TABLE
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS face_embeddings (
+            student_id TEXT PRIMARY KEY,
+            embedding TEXT NOT NULL
+        )
+    """)
+
+    # EXISTING DATABASE MIGRATIONS
     ensure_column(cursor, "students", "password", "password TEXT")
+    ensure_column(cursor, "students", "profile_image", "profile_image TEXT")
+
     ensure_column(cursor, "lectures", "faculty_id", "faculty_id TEXT")
+    ensure_column(cursor, "lectures", "subject_code", "subject_code TEXT")
     ensure_column(cursor, "lectures", "latitude", "latitude REAL")
     ensure_column(cursor, "lectures", "longitude", "longitude REAL")
     ensure_column(cursor, "lectures", "radius", "radius REAL DEFAULT 50")
-    ensure_column(cursor, "attendance", "lecture_id", "lecture_id INTEGER")
     ensure_column(cursor, "lectures", "branch", "branch TEXT")
     ensure_column(cursor, "lectures", "semester", "semester INTEGER")
     ensure_column(cursor, "lectures", "section", "section TEXT")
     ensure_column(cursor, "lectures", "lecture_date", "lecture_date TEXT")
+
+    ensure_column(cursor, "attendance", "lecture_id", "lecture_id INTEGER")
 
     normalize_lecture_times(conn)
 
@@ -184,14 +433,16 @@ def initialize_database():
     conn.close()
 
 
-initialize_database()
+if not DATABASE_PATH.exists():
+    initialize_database()
 
 def save_face_embedding(student_id, image_path):
 
     embedding = DeepFace.represent(
         img_path=image_path,
         model_name="Facenet",
-        enforce_detection=True
+        enforce_detection=True,
+        anti_spoofing=True
     )
 
     vector = embedding[0]["embedding"]
@@ -215,6 +466,7 @@ def save_face_embedding(student_id, image_path):
 
 
 @app.route("/students")
+@require_auth("faculty")
 def get_students():
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -240,6 +492,7 @@ def get_students():
     }
 
 @app.route("/attendance/subject/<subject>")
+@require_auth("faculty")
 def get_subject_attendance(subject):
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -253,8 +506,9 @@ def get_subject_attendance(subject):
         JOIN students
         ON attendance.student_id = students.student_id
         WHERE lectures.subject = ?
+        AND lectures.faculty_id = ?
         """,
-        (subject,)
+        (subject, g.current_user["sub"])
     )
 
     records = cursor.fetchall()
@@ -272,34 +526,128 @@ def get_subject_attendance(subject):
     }
 
 
-@app.route("/login/<student_id>/<password>")
-def login(student_id, password):
+@app.route("/login", methods=["POST"])
+def login():
+    data = get_json_object()
+    if data is None:
+        return {
+            "success": False,
+            "message": "A JSON request body is required."
+        }, 400
+
+    student_id = str(data.get("student_id", "")).strip().upper()
+    password = data.get("password", "")
+
+    if not student_id or not isinstance(password, str) or not password:
+        return {
+            "success": False,
+            "message": "Student ID and password are required."
+        }, 400
+
+    if get_token_serializer() is None:
+        return {
+            "success": False,
+            "message": "Authentication is not configured."
+        }, 503
+
     conn = get_db_connection()
-    cursor = conn.cursor()
 
-    cursor.execute(
-        """
-        SELECT full_name
-        FROM students
-        WHERE student_id = ?
-        AND password = ?
-        """,
-        (student_id, password)
-    )
+    try:
+        cursor = conn.cursor()
 
-    student = cursor.fetchone()
-    conn.close()
+        cursor.execute(
+            """
+            SELECT full_name, password
+            FROM students
+            WHERE student_id = ?
+            """,
+            (student_id,)
+        )
 
-    if student:
+        student = cursor.fetchone()
+
+        if not student:
+            return {
+                "success": False,
+                "message": "Invalid credentials"
+            }, 401
+
+        stored_password = student["password"]
+        if not verify_password_and_upgrade(
+            conn,
+            "students",
+            "student_id",
+            student_id,
+            stored_password,
+            password
+        ):
+            return {
+                "success": False,
+                "message": "Invalid credentials"
+            }, 401
+
+        token = create_access_token("student", student_id)
+
         return {
             "success": True,
-            "name": student[0]
+            "name": student["full_name"],
+            "access_token": token
         }
 
-    return {
-        "success": False,
-        "message": "Invalid credentials"
-    }
+    finally:
+        conn.close()
+
+
+@app.route("/faculty-login", methods=["POST"])
+def faculty_login():
+    data = get_json_object()
+    if data is None:
+        return {
+            "success": False,
+            "message": "A JSON request body is required."
+        }, 400
+
+    faculty_id = str(data.get("faculty_id", "")).strip().upper()
+    password = data.get("password", "")
+    if not faculty_id or not isinstance(password, str) or not password:
+        return {
+            "success": False,
+            "message": "Faculty ID and password are required."
+        }, 400
+
+    if get_token_serializer() is None:
+        return {
+            "success": False,
+            "message": "Authentication is not configured."
+        }, 503
+
+    conn = get_db_connection()
+    try:
+        faculty = conn.execute(
+            "SELECT name, password FROM faculty WHERE faculty_id = ?",
+            (faculty_id,)
+        ).fetchone()
+        if not faculty or not verify_password_and_upgrade(
+            conn,
+            "faculty",
+            "faculty_id",
+            faculty_id,
+            faculty["password"],
+            password
+        ):
+            return {
+                "success": False,
+                "message": "Invalid credentials."
+            }, 401
+
+        return {
+            "success": True,
+            "name": faculty["name"],
+            "access_token": create_access_token("faculty", faculty_id)
+        }
+    finally:
+        conn.close()
+
 
 def get_student_id_from_label(label):
     mapping = []
@@ -317,81 +665,157 @@ def get_student_id_from_label(label):
 
 
 @app.route("/mark-attendance", methods=["POST"])
+@require_auth("student")
 def mark_attendance():
-
-    if "image" not in request.files:
+    image = request.files.get("image")
+    if image is None:
         return {
             "success": False,
-            "message": "No image uploaded"
-        }
+            "message": "No image uploaded."
+        }, 400
 
-    image = request.files["image"]
-
-    login_student_id = request.form.get("student_id")
-    lecture_id = request.form.get("lecture_id")
-
-    filename = f"{login_student_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg"
-
-    file_bytes = np.frombuffer(image.read(), np.uint8)
-    img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
-
-    if img is None:
+    authenticated_student_id = g.current_user["sub"]
+    submitted_student_id = request.form.get("student_id", "").strip().upper()
+    if submitted_student_id and submitted_student_id != authenticated_student_id:
         return {
             "success": False,
-            "message": "Invalid image"
-        }
+            "message": "Student identity does not match the authenticated account."
+        }, 403
 
-    print("ATTENDANCE IMAGE SIZE:", img.shape)
-
-    if img is None:
+    try:
+        lecture_id = int(request.form.get("lecture_id", ""))
+        student_latitude = float(request.form.get("latitude", ""))
+        student_longitude = float(request.form.get("longitude", ""))
+    except (TypeError, ValueError):
         return {
             "success": False,
-            "message": "Invalid image file"
-        }
+            "message": "A valid lecture ID and location are required."
+        }, 400
 
-    student_latitude = float(
-        request.form.get("latitude", 0)
-    )
-
-    student_longitude = float(
-        request.form.get("longitude", 0)
-    )
-
-    login_student_id = request.form.get(
-        "student_id"
-    )
-
-    lecture_id = request.form.get(
-        "lecture_id"
-    )
-
-    print("Student Lat:", student_latitude)
-    print("Student Lng:", student_longitude)
-    print("Login Student ID:", login_student_id)
-    print("Lecture ID:", lecture_id)
+    attendance_code = request.form.get("attendance_code", "").strip()
+    if (
+        lecture_id <= 0
+        or not np.isfinite(student_latitude)
+        or not np.isfinite(student_longitude)
+        or not -90 <= student_latitude <= 90
+        or not -180 <= student_longitude <= 180
+        or not re.fullmatch(r"\d{8}", attendance_code)
+    ):
+        return {
+            "success": False,
+            "message": "Invalid lecture ID, location, or attendance code."
+        }, 400
 
     conn = get_db_connection()
     cursor = conn.cursor()
 
     try:
+        cursor.execute(
+            """
+            SELECT full_name, branch, semester, section
+            FROM students
+            WHERE student_id = ?
+            """,
+            (authenticated_student_id,)
+        )
+        student = cursor.fetchone()
+        if not student:
+            return {
+                "success": False,
+                "message": "Student not found."
+            }, 404
+
+        cursor.execute(
+            """
+            SELECT id, latitude, longitude, radius, branch, semester,
+                   section, lecture_date, start_time, end_time
+            FROM lectures
+            WHERE id = ?
+            """,
+            (lecture_id,)
+        )
+        lecture = cursor.fetchone()
+        if not lecture:
+            return {
+                "success": False,
+                "message": "Lecture not found."
+            }, 404
+
+        now = datetime.now()
+        today = now.strftime("%Y-%m-%d")
+        current_time = now.strftime("%H:%M")
+        lecture_start = normalize_time_value(lecture["start_time"])
+        lecture_end = normalize_time_value(lecture["end_time"])
+        if (
+            lecture["lecture_date"] != today
+            or lecture_start is None
+            or lecture_end is None
+            or not lecture_start <= current_time <= lecture_end
+        ):
+            return {
+                "success": False,
+                "message": "Attendance is available only during the scheduled lecture."
+            }, 409
+
+        if (
+            str(student["branch"] or "").strip().upper()
+            != str(lecture["branch"] or "").strip().upper()
+            or student["semester"] != lecture["semester"]
+            or str(student["section"] or "").strip().upper()
+            != str(lecture["section"] or "").strip().upper()
+        ):
+            return {
+                "success": False,
+                "message": "This lecture is not assigned to your cohort."
+            }, 403
+
+        if not verify_student_attendance_code(
+            authenticated_student_id,
+            lecture_id,
+            attendance_code
+        ):
+            return {
+                "success": False,
+                "message": "Invalid or expired attendance code."
+            }, 403
+
+        lecture_lat = lecture["latitude"]
+        lecture_lng = lecture["longitude"]
+        if lecture_lat is None or lecture_lng is None:
+            return {
+                "success": False,
+                "message": "Lecture location is unavailable."
+            }, 409
+
+        distance = calculate_distance(
+            student_latitude,
+            student_longitude,
+            lecture_lat,
+            lecture_lng
+        )
+        if distance > (lecture["radius"] or 50):
+            return {
+                "success": False,
+                "message": "Outside lecture radius."
+            }, 403
+
+        file_bytes = np.frombuffer(image.read(), np.uint8)
+        img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
+        if img is None:
+            return {
+                "success": False,
+                "message": "Invalid image file."
+            }, 400
 
         embedding = DeepFace.represent(
-    img_path=image,
-    model_name="Facenet",
-    detector_backend="retinaface",
-    enforce_detection=True,
-    align=True
-)
-
-        current_embedding = np.array(
-            embedding[0]["embedding"]
+            img_path=img,
+            model_name="Facenet",
+            detector_backend="retinaface",
+            enforce_detection=True,
+            align=True,
+            anti_spoofing=True
         )
-        print("ATTENDANCE LENGTH:", len(current_embedding))
-        print("ATTENDANCE FIRST 5:", current_embedding[:5])
-        print("Attendance Embedding Length:", len(current_embedding))
-        print("Attendance Min:", np.min(current_embedding))
-        print("Attendance Max:", np.max(current_embedding))
-        print("Attendance Mean:", np.mean(current_embedding))
+        current_embedding = np.array(embedding[0]["embedding"])
 
         cursor.execute("""
             SELECT student_id, embedding
@@ -404,7 +828,7 @@ def mark_attendance():
             return {
                 "success": False,
                 "message": "No face embeddings found"
-            }
+            }, 404
 
         best_student = None
         best_distance = 999
@@ -422,20 +846,10 @@ def mark_attendance():
                 db_embedding
             )
 
-            print(
-                "Compare:",
-                db_student_id,
-                "Distance:",
-                distance
-            )
-
             if distance < best_distance:
 
                 best_distance = distance
                 best_student = db_student_id
-
-        print("Best Match:", best_student)
-        print("Best Distance:", best_distance)
 
         if best_student is None:
 
@@ -453,72 +867,14 @@ def mark_attendance():
 
         student_id = best_student
 
-        if str(student_id) != str(login_student_id):
+        if str(student_id) != authenticated_student_id:
 
             return {
                 "success": False,
                 "message": "Face does not match logged-in student"
             }
 
-        cursor.execute(
-            """
-            SELECT full_name
-            FROM students
-            WHERE student_id = ?
-            """,
-            (student_id,)
-        )
-
-        student = cursor.fetchone()
-
-        if not student:
-
-            return {
-                "success": False,
-                "message": "Student not found"
-            }
-
-        student_name = student[0]
-
-        current_time = datetime.now().strftime("%H:%M")
-        today = datetime.now().strftime("%Y-%m-%d")
-
-        cursor.execute(
-            """
-            SELECT id, latitude, longitude, radius
-            FROM lectures
-            WHERE id = ?
-            """,
-            (lecture_id,)
-        )
-
-        lecture = cursor.fetchone()
-
-        if not lecture:
-
-            return {
-                "success": False,
-                "message": "Lecture not found"
-            }
-
-        lecture_id, lecture_lat, lecture_lng, lecture_radius = lecture
-
-        print("LECTURE LOCATION:", lecture_lat, lecture_lng)
-        distance = calculate_distance(
-            student_latitude,
-            student_longitude,
-            lecture_lat,
-            lecture_lng
-        )
-
-        print("Distance:", distance)
-
-        if distance > lecture_radius:
-
-            return {
-                "success": False,
-                "message": "Outside lecture radius"
-            }
+        student_name = student["full_name"]
 
         cursor.execute(
             """
@@ -565,77 +921,109 @@ def mark_attendance():
 
         conn.commit()
 
-        print({
-    "success": True,
-    "name": student_name,
-    "message": "Attendance Marked Successfully"
-})
-
         return {
             "success": True,
             "name": student_name,
             "message": "Attendance Marked Successfully"
         }
 
-    except Exception as e:
-
-        print("ERROR:", str(e))
+    except Exception:
+        conn.rollback()
+        logger.exception("Attendance processing failed")
 
         return {
             "success": False,
-            "message": str(e)
-        }
+            "message": "Unable to mark attendance. Please try again."
+        }, 500
 
     finally:
         conn.close()
 
 @app.route("/create-lecture", methods=["POST"])
+@require_auth("faculty")
 def create_lecture():
-    data = request.get_json(silent=True) or {}
+    data = get_json_object()
+    if data is None:
+        return {
+            "success": False,
+            "message": "A JSON request body is required."
+        }, 400
 
-    subject = data.get("subject")
-    subject_code = data.get("subject_code", "").strip().upper()
-    branch = data.get("branch", "").strip().upper()
+    subject = clean_text(data.get("subject"))
+    subject_code = clean_text(data.get("subject_code")).upper()
+    branch = clean_text(data.get("branch")).upper()
 
     semester = data.get("semester")
-    section = data.get("section", "").strip().upper()
+    section = clean_text(data.get("section")).upper()
     lecture_date = data.get("lecture_date")
     raw_start_time = data.get("start_time")
     raw_end_time = data.get("end_time")
     start_time = normalize_time_value(raw_start_time)
     end_time = normalize_time_value(raw_end_time)
-    faculty_id = data.get("faculty_id")
+    submitted_faculty_id = clean_text(data.get("faculty_id"))
+    faculty_id = g.current_user["sub"]
     latitude = data.get("latitude")
     longitude = data.get("longitude")
     radius = data.get("radius", 50)
 
-    if (
-    not subject
-    or not subject_code
-    or not start_time
-    or not end_time
-    or not faculty_id
-    or not branch
-    or not semester
-    or not section
-    or not lecture_date
+    if submitted_faculty_id and (
+        str(submitted_faculty_id).strip().upper() != faculty_id
     ):
-    
-        return {
-        "success": False,
-        "message": "Missing required fields"
-        }, 400
-
-    if raw_start_time is not None and start_time is None:
         return {
             "success": False,
-            "message": "Invalid start_time format"
-        }, 400
+            "message": "Faculty identity does not match the authenticated account."
+        }, 403
 
-    if raw_end_time is not None and end_time is None:
+    if (
+        not subject
+        or not subject_code
+        or not start_time
+        or not end_time
+        or not branch
+        or not section
+        or not lecture_date
+    ):
         return {
             "success": False,
-            "message": "Invalid end_time format"
+            "message": "Missing required fields."
+        }, 400
+
+    if start_time is None:
+        return {
+            "success": False,
+            "message": "Invalid start_time format."
+        }, 400
+
+    if end_time is None or start_time >= end_time:
+        return {
+            "success": False,
+            "message": "Invalid end_time format."
+        }, 400
+
+    try:
+        semester = int(semester)
+        latitude = float(latitude)
+        longitude = float(longitude)
+        radius = float(radius)
+        datetime.strptime(lecture_date, "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return {
+            "success": False,
+            "message": "Invalid semester, lecture date, or location."
+        }, 400
+
+    if (
+        semester < 1
+        or not np.isfinite(latitude)
+        or not np.isfinite(longitude)
+        or not np.isfinite(radius)
+        or not -90 <= latitude <= 90
+        or not -180 <= longitude <= 180
+        or radius <= 0
+    ):
+        return {
+            "success": False,
+            "message": "Invalid semester, lecture date, or location."
         }, 400
 
     conn = get_db_connection()
@@ -663,8 +1051,6 @@ def create_lecture():
     )
 
     existing_lecture = cursor.fetchone()
-    print("Existing Lecture:", existing_lecture)
-
     if existing_lecture:
         conn.close()
         return {
@@ -708,22 +1094,81 @@ def create_lecture():
     )
 
     conn.commit()
+    lecture_id = cursor.lastrowid
     conn.close()
 
     return {
         "success": True,
-        "message": "Lecture Created"
+        "message": "Lecture Created",
+        "lecture_id": lecture_id
+    }
+
+
+@app.route(
+    "/faculty/lectures/<int:lecture_id>/attendance-code",
+    methods=["GET"]
+)
+@require_auth("faculty")
+def get_lecture_attendance_code(lecture_id):
+    conn = get_db_connection()
+    try:
+        lecture = conn.execute(
+            """
+            SELECT faculty_id, lecture_date, start_time, end_time
+            FROM lectures
+            WHERE id = ?
+            """,
+            (lecture_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+
+    if not lecture:
+        return {
+            "success": False,
+            "message": "Lecture not found."
+        }, 404
+
+    if lecture["faculty_id"] != g.current_user["sub"]:
+        return {
+            "success": False,
+            "message": "You are not authorized to view this lecture's code."
+        }, 403
+
+    now = datetime.now()
+    current_time = now.strftime("%H:%M")
+    start_time = normalize_time_value(lecture["start_time"])
+    end_time = normalize_time_value(lecture["end_time"])
+    if (
+        lecture["lecture_date"] != now.strftime("%Y-%m-%d")
+        or start_time is None
+        or end_time is None
+        or not start_time <= current_time <= end_time
+    ):
+        return {
+            "success": False,
+            "message": "Attendance codes are available only during the scheduled lecture."
+        }, 409
+
+    return {
+        "success": True,
+        "attendance_code": create_attendance_code(lecture_id),
+        "valid_for_seconds": (
+            ATTENDANCE_CODE_PERIOD_SECONDS
+            - int(time.time()) % ATTENDANCE_CODE_PERIOD_SECONDS
+        )
     }
 
 
 @app.route("/student-report")
+@require_auth("faculty")
 def student_report_all():
     conn = get_db_connection()
     cursor = conn.cursor()
 
     cursor.execute(
         """
-        SELECT students.name,
+        SELECT students.full_name,
                lectures.subject,
                attendance.date,
                attendance.time
@@ -732,7 +1177,9 @@ def student_report_all():
         ON attendance.student_id = students.student_id
         JOIN lectures
         ON attendance.lecture_id = lectures.id
-        """
+        WHERE lectures.faculty_id = ?
+        """,
+        (g.current_user["sub"],)
     )
 
     records = cursor.fetchall()
@@ -752,13 +1199,14 @@ def student_report_all():
 
 
 @app.route("/export-csv")
+@require_auth("faculty")
 def export_all_csv():
     conn = get_db_connection()
     cursor = conn.cursor()
 
     cursor.execute(
         """
-        SELECT students.name,
+        SELECT students.full_name,
                lectures.subject,
                attendance.date,
                attendance.time
@@ -767,7 +1215,9 @@ def export_all_csv():
         ON attendance.student_id = students.student_id
         JOIN lectures
         ON attendance.lecture_id = lectures.id
-        """
+        WHERE lectures.faculty_id = ?
+        """,
+        (g.current_user["sub"],)
     )
 
     records = cursor.fetchall()
@@ -795,13 +1245,21 @@ def export_all_csv():
 
 
 @app.route("/export-csv/<faculty_id>")
+@require_auth("faculty")
 def export_faculty_csv(faculty_id):
+    if not faculty_owns_path(faculty_id):
+        return {
+            "success": False,
+            "message": "You are not authorized to export this faculty's report."
+        }, 403
+
+    faculty_id = g.current_user["sub"]
     conn = get_db_connection()
     cursor = conn.cursor()
 
     cursor.execute(
         """
-        SELECT students.name,
+        SELECT students.full_name,
                lectures.subject,
                attendance.date,
                attendance.time
@@ -839,74 +1297,101 @@ def export_faculty_csv(faculty_id):
     }
 @app.route('/register-faculty', methods=['POST'])
 def register_faculty():
-    data = request.json
+    data = get_json_object()
+    if data is None:
+        return {
+            "success": False,
+            "message": "A JSON request body is required."
+        }, 400
 
-    faculty_id = data['faculty_id'].strip().upper()
-    name = data['name'].strip().upper()
-    password = data['password']
+    faculty_id = clean_text(data.get("faculty_id")).upper()
+    name = clean_text(data.get("name"))
+    password = data.get("password")
+    if (
+        not re.fullmatch(r"[A-Z0-9._-]{3,32}", faculty_id)
+        or not name
+        or not valid_new_password(password)
+    ):
+        return {
+            "success": False,
+            "message": "Enter a valid faculty ID, name, and password (at least 12 characters)."
+        }, 400
 
-    conn = sqlite3.connect(DATABASE_PATH)
-    cursor = conn.cursor()
+    if get_token_serializer() is None:
+        return {
+            "success": False,
+            "message": "Authentication is not configured."
+        }, 503
+
+    registration_code = os.environ.get("ATTENDIFY_FACULTY_REGISTRATION_CODE", "")
+    supplied_code = data.get("registration_code")
+    if len(registration_code) < 32:
+        return {
+            "success": False,
+            "message": "Faculty registration is not configured."
+        }, 503
+    if (
+        not isinstance(supplied_code, str)
+        or not hmac.compare_digest(
+            registration_code.encode("utf-8"),
+            supplied_code.encode("utf-8")
+        )
+    ):
+        return {
+            "success": False,
+            "message": "Invalid faculty registration code."
+        }, 403
+
+    conn = get_db_connection()
 
     try:
-        cursor.execute("""
+        conn.execute("""
             INSERT INTO faculty
             (faculty_id, name, password)
             VALUES (?, ?, ?)
         """, (
-           faculty_id, 
-	name, 
-	password
+            faculty_id,
+            name,
+            generate_password_hash(password)
         ))
 
         conn.commit()
 
         return {
             "success": True,
-            "message": "faculty Registered Successfully"
+            "message": "Faculty registered successfully."
         }
 
-    except Exception as e:
+    except sqlite3.IntegrityError:
+        conn.rollback()
         return {
             "success": False,
-            "message": str(e)
-        }
+            "message": "Faculty ID already registered."
+        }, 409
+
+    except Exception:
+        conn.rollback()
+        logger.exception("Faculty registration failed")
+
+        return {
+            "success": False,
+            "message": "Faculty registration failed. Please try again."
+        }, 500
 
     finally:
         conn.close()
-    
-@app.route("/faculty-login/<faculty_id>/<password>")
-def faculty_login(faculty_id, password):
-    conn = get_db_connection()
-    cursor = conn.cursor()
-
-    cursor.execute(
-        """
-        SELECT name
-        FROM faculty
-        WHERE faculty_id = ?
-        AND password = ?
-        """,
-        (faculty_id.strip().upper(), password)
-    )
-
-    faculty = cursor.fetchone()
-    conn.close()
-
-    if faculty:
-        return {
-            "success": True,
-            "name": faculty[0]
-        }
-
-    return {
-        "success": False,
-        "message": "Invalid Faculty Credentials"
-    }
 
 
 @app.route("/student-report/<faculty_id>")
+@require_auth("faculty")
 def student_report_by_faculty(faculty_id):
+    if not faculty_owns_path(faculty_id):
+        return {
+            "success": False,
+            "message": "You are not authorized to view this faculty's report."
+        }, 403
+    faculty_id = g.current_user["sub"]
+
     conn = get_db_connection()
     cursor = conn.cursor()
 
@@ -942,28 +1427,76 @@ def student_report_by_faculty(faculty_id):
     }
 @app.route('/register-student', methods=['POST'])
 def register_student():
-    data = request.json
-
-    student_id = data['student_id'].strip().upper()
-    full_name = data['full_name'].strip().upper()
-    branch = data['branch'].strip().upper()
-    semester = data['semester']
-    section = data['section'].strip().upper()
-    email = data['email'].strip().upper()
-    mobile = data["mobile"].strip()
-
-    if not mobile.isdigit() or len(mobile) != 10:
+    data = get_json_object()
+    if data is None:
         return {
             "success": False,
-            "message": "Mobile number must be exactly 10 digits"
+            "message": "A JSON request body is required."
         }, 400
-    password = data['password']
 
-    conn = sqlite3.connect(DATABASE_PATH)
-    cursor = conn.cursor()
+    student_id = clean_text(data.get("student_id")).upper()
+    full_name = clean_text(data.get("full_name"))
+    branch = clean_text(data.get("branch")).upper()
+    section = clean_text(data.get("section")).upper()
+    email = clean_text(data.get("email"))
+    mobile = clean_text(data.get("mobile"))
+    password = data.get("password")
+    try:
+        semester = int(data.get("semester"))
+    except (TypeError, ValueError):
+        return {
+            "success": False,
+            "message": "Semester must be a valid number."
+        }, 400
+
+    if (
+        not re.fullmatch(r"[A-Z0-9._-]{3,32}", student_id)
+        or not full_name
+        or not branch
+        or not section
+        or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email)
+        or semester < 1
+        or not mobile.isdigit()
+        or len(mobile) != 10
+        or not valid_new_password(password)
+    ):
+        return {
+            "success": False,
+            "message": "Enter valid registration details, a 10-digit mobile number, and a password of at least 12 characters."
+        }, 400
+
+    if get_token_serializer() is None:
+        return {
+            "success": False,
+            "message": "Authentication is not configured."
+        }, 503
+
+    registration_codes = load_student_registration_codes()
+    if registration_codes is None:
+        return {
+            "success": False,
+            "message": "Student registration is not configured."
+        }, 503
+
+    expected_code = registration_codes.get(student_id)
+    supplied_code = data.get("registration_code")
+    if (
+        expected_code is None
+        or not isinstance(supplied_code, str)
+        or not hmac.compare_digest(
+            expected_code.encode("utf-8"),
+            supplied_code.encode("utf-8")
+        )
+    ):
+        return {
+            "success": False,
+            "message": "Invalid student registration code."
+        }, 403
+
+    conn = get_db_connection()
 
     try:
-        cursor.execute("""
+        conn.execute("""
             INSERT INTO students
             (student_id, full_name, branch,
              semester, section, email,
@@ -977,190 +1510,191 @@ def register_student():
             section,
             email,
             mobile,
-            password
+            generate_password_hash(password)
         ))
 
         conn.commit()
 
         return {
             "success": True,
-            "message": "Student Registered Successfully"
+            "message": "Student registered successfully.",
+            "access_token": create_access_token("student", student_id)
         }
 
-    except Exception as e:
+    except sqlite3.IntegrityError:
+        conn.rollback()
         return {
             "success": False,
-            "message": str(e)
-        }
+            "message": "Student ID already registered."
+        }, 409
+
+    except Exception:
+        conn.rollback()
+        logger.exception("Student registration failed")
+
+        return {
+            "success": False,
+            "message": "Student registration failed. Please try again."
+        }, 500
 
     finally:
         conn.close()
 
+
 def is_duplicate_face(new_embedding, threshold=0.40):
 
     conn = get_db_connection()
-    cursor = conn.cursor()
-
-    cursor.execute("""
-        SELECT student_id, embedding
-        FROM face_embeddings
-    """)
-
-    rows = cursor.fetchall()
-    conn.close()
+    try:
+        rows = conn.execute("""
+            SELECT student_id, embedding
+            FROM face_embeddings
+        """).fetchall()
+    finally:
+        conn.close()
 
     new_embedding = np.array(new_embedding)
 
-    print("Total embeddings:", len(rows))
-
     for row in rows:
-
-        student_id = row[0]
-        stored_embedding = np.array(json.loads(row[1]))
-
-        distance = cosine(new_embedding, stored_embedding)
-
-        print(
-            "Checking:",
-            student_id,
-            "Distance:",
-            distance
-        )
-
-        if distance <= threshold:
-            return True, student_id
+        stored_embedding = np.array(json.loads(row["embedding"]))
+        if cosine(new_embedding, stored_embedding) <= threshold:
+            return True, row["student_id"]
 
     return False, None
 
+
 @app.route('/upload-face', methods=['POST'])
+@require_auth("student")
 def upload_face():
-
-    student_id = request.form.get("student_id")
-
-    image = request.files.get("image")
-
-
-    if not student_id or not image:
-
+    student_id = g.current_user["sub"]
+    submitted_student_id = request.form.get("student_id", "").strip().upper()
+    image_file = request.files.get("image")
+    if submitted_student_id and submitted_student_id != student_id:
         return jsonify({
             "success": False,
-            "message": "Missing data"
-        })
+            "message": "Student identity does not match the authenticated account."
+        }), 403
+    if image_file is None:
+        return jsonify({
+            "success": False,
+            "message": "An image is required."
+        }), 400
 
-    save_dir = os.path.join(
-        "dataset",
-        student_id
-    )
+    if not re.fullmatch(r"[A-Z0-9._-]{3,32}", student_id):
+        return jsonify({
+            "success": False,
+            "message": "Invalid student ID."
+        }), 400
 
-    os.makedirs(save_dir, exist_ok=True)
+    image_bytes = image_file.read()
+    image = cv2.imdecode(np.frombuffer(image_bytes, np.uint8), cv2.IMREAD_COLOR)
+    if image is None or image.shape[0] < 80 or image.shape[1] < 80:
+        return jsonify({
+            "success": False,
+            "message": "The uploaded file is not a valid face image."
+        }), 400
 
-    image_path = os.path.join(
-        save_dir,
-        image.filename
-    )
-
-    image.save(image_path)
-    image = cv2.imread(image_path)
-
-    if image is not None:
-        print("REGISTER IMAGE SIZE:", image.shape)
-    else:
-        print("Could not read registration image")
+    save_dir = DATASET_PATH / student_id
+    save_dir.mkdir(parents=True, exist_ok=True)
+    image_path = save_dir / f"{uuid4().hex}.jpg"
+    if not cv2.imwrite(str(image_path), image):
+        return jsonify({
+            "success": False,
+            "message": "The image could not be stored."
+        }), 500
 
     try:
-
         embedding = DeepFace.represent(
-    img_path=image_path,
-    model_name="Facenet",
-    detector_backend="retinaface",
-    enforce_detection=True,
-    align=True
-)
-
+            img_path=str(image_path),
+            model_name="Facenet",
+            detector_backend="retinaface",
+            enforce_detection=True,
+            align=True,
+            anti_spoofing=True
+        )
         vector = embedding[0]["embedding"]
-        print("Registration Embedding Length:", len(vector))
-        print("Registration Min:", min(vector))
-        print("Registration Max:", max(vector))
-        print("Registration Mean:", np.mean(vector))
-        duplicate, existing_student = is_duplicate_face(vector)
-        print("Duplicate:", duplicate)
-        print("Existing Student:", existing_student)
-        print("REGISTER LENGTH:", len(vector))
-        print("REGISTER FIRST 5:", vector[:5])
+        if len(vector) != 128 or not np.isfinite(vector).all():
+            raise ValueError("Face model returned an invalid embedding.")
+
+        duplicate, _ = is_duplicate_face(vector)
 
         if duplicate:
-
-            # Reject duplicate face without deleting student account
-            if os.path.exists(image_path):
-                os.remove(image_path)
-
+            image_path.unlink(missing_ok=True)
             return jsonify({
                 "success": False,
-                "message": f"This face is already registered with Student ID {existing_student}"
+                "message": "This face is already registered."
             }), 409 
 
         conn = get_db_connection()
-        cursor = conn.cursor()
-
-        cursor.execute("""
-            INSERT OR REPLACE INTO face_embeddings
-            (student_id, embedding)
-            VALUES (?, ?)
-        """, (
-            student_id,
-            json.dumps(vector)
-        ))
-
-        conn.commit()
-        conn.close()
+        try:
+            conn.execute("""
+                INSERT OR REPLACE INTO face_embeddings
+                (student_id, embedding)
+                VALUES (?, ?)
+            """, (student_id, json.dumps(vector)))
+            conn.commit()
+        finally:
+            conn.close()
 
         return jsonify({
             "success": True,
             "message": "Face embedding saved"
         })
 
-    except Exception as e:
-
+    except Exception:
+        image_path.unlink(missing_ok=True)
+        logger.exception("Face registration failed")
         return jsonify({
             "success": False,
-            "message": str(e)
-        })
-    
+            "message": "Face registration failed. Please try again."
+        }), 500
 
-    
+
 @app.route('/train-model', methods=['POST'])
+@require_auth("faculty")
 def train_model_api():
-
+    training_script = BASE_DIR / "train_model.py"
+    if not training_script.is_file():
+        return jsonify({
+            "success": False,
+            "message": "Model training is unavailable on this installation."
+        }), 501
     try:
-
         result = subprocess.run(
-        [
-        "python",
-        "train_model.py"
-        ],
-        capture_output=True,
-        text=True,
-        cwd=os.path.dirname(os.path.abspath(__file__))
+            [sys.executable, str(training_script)],
+            capture_output=True,
+            text=True,
+            cwd=str(BASE_DIR),
+            timeout=300,
+            check=False
         )
-
-
+        if result.returncode != 0:
+            logger.error("Model training failed: %s", result.stderr[-4000:])
+            return jsonify({
+                "success": False,
+                "message": "Model training failed."
+            }), 500
         return jsonify({
             "success": True,
             "output": result.stdout
         })
-
-    except Exception as e:
-
+    except (OSError, subprocess.TimeoutExpired):
+        logger.exception("Model training could not be completed")
         return jsonify({
             "success": False,
-            "error": str(e)
+            "message": "Model training could not be completed."
         }), 500
     
 @app.route("/student/live-lectures/<student_id>", methods=["GET"])
+@require_auth("student")
 def get_live_lectures(student_id):
+    if not student_owns_path(student_id):
+        return {
+            "success": False,
+            "message": "You are not authorized to view this student's lectures."
+        }, 403
+    student_id = g.current_user["sub"]
 
     conn = get_db_connection()
-    conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
 
     cursor.execute("""
@@ -1170,9 +1704,6 @@ def get_live_lectures(student_id):
     """, (student_id,))
 
     student = cursor.fetchone()
-    print("Student Data:")
-    print(dict(student))
-
     if not student:
         conn.close()
         return {
@@ -1182,8 +1713,6 @@ def get_live_lectures(student_id):
 
     today = datetime.now().strftime("%Y-%m-%d")
     current_time = datetime.now().strftime("%H:%M")
-    print("Today:", today)
-    print("Current Time:", current_time)    
 
     cursor.execute("""
         SELECT *
@@ -1204,7 +1733,6 @@ def get_live_lectures(student_id):
     ))
 
     lectures = [dict(row) for row in cursor.fetchall()]
-    print("Lectures Found:", len(lectures))
 
     conn.close()
 
@@ -1213,7 +1741,14 @@ def get_live_lectures(student_id):
         "lectures": lectures
     }
 @app.route("/student/attendance-summary/<student_id>", methods=["GET"])
+@require_auth("student")
 def attendance_summary(student_id):
+    if not student_owns_path(student_id):
+        return {
+            "success": False,
+            "message": "You are not authorized to view this student's attendance."
+        }, 403
+    student_id = g.current_user["sub"]
 
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -1234,14 +1769,18 @@ def attendance_summary(student_id):
     }
 
 @app.route("/faculty/lecture-summary/<faculty_id>", methods=["GET"])
+@require_auth("faculty")
 def faculty_lecture_summary(faculty_id):
+    if not faculty_owns_path(faculty_id):
+        return {
+            "success": False,
+            "message": "You are not authorized to view this faculty's lectures."
+        }, 403
 
     faculty_id = faculty_id.strip().upper()
 
     conn = get_db_connection()
     cursor = conn.cursor()
-
-    print("Faculty ID Received:", faculty_id)
 
     cursor.execute("""
     SELECT subject,
@@ -1253,7 +1792,6 @@ def faculty_lecture_summary(faculty_id):
 """, (faculty_id,))
 
     rows = cursor.fetchall()
-    print(rows)
 
     data = []
 
@@ -1273,7 +1811,14 @@ def faculty_lecture_summary(faculty_id):
 
 
 @app.route("/student/attendance-percentage/<student_id>")
+@require_auth("student")
 def attendance_percentage(student_id):
+    if not student_owns_path(student_id):
+        return {
+            "success": False,
+            "message": "You are not authorized to view this student's attendance."
+        }, 403
+    student_id = g.current_user["sub"]
 
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -1338,7 +1883,14 @@ def attendance_percentage(student_id):
         "section": section
     }
 @app.route("/student/subject-attendance/<student_id>")
+@require_auth("student")
 def subject_attendance(student_id):
+    if not student_owns_path(student_id):
+        return {
+            "success": False,
+            "message": "You are not authorized to view this student's attendance."
+        }, 403
+    student_id = g.current_user["sub"]
 
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -1424,7 +1976,14 @@ def subject_attendance(student_id):
         "subjects": result
     }
 @app.route("/student/profile/<student_id>")
+@require_auth("student")
 def student_profile(student_id):
+    if not student_owns_path(student_id):
+        return {
+            "success": False,
+            "message": "You are not authorized to view this student's profile."
+        }, 403
+    student_id = g.current_user["sub"]
 
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -1460,46 +2019,104 @@ def student_profile(student_id):
     }
 
 @app.route("/student/upload-profile-image", methods=["POST"])
+@require_auth("student")
 def upload_profile_image():
 
-    student_id = request.form.get("student_id")
+    student_id = g.current_user["sub"]
+    submitted_student_id = request.form.get("student_id", "").strip().upper()
+    if submitted_student_id and submitted_student_id != student_id:
+        return {
+            "success": False,
+            "message": "Student identity does not match the authenticated account."
+        }, 403
 
-    if "image" not in request.files:
-        return {"success": False, "message": "No image uploaded"}
+    image_file = request.files.get("image")
+    if image_file is None:
+        return {"success": False, "message": "No image uploaded."}, 400
+    if not re.fullmatch(r"[A-Z0-9._-]{3,32}", student_id):
+        return {"success": False, "message": "Invalid student ID."}, 400
 
-    image = request.files["image"]
+    image = cv2.imdecode(
+        np.frombuffer(image_file.read(), np.uint8),
+        cv2.IMREAD_COLOR
+    )
+    if image is None:
+        return {"success": False, "message": "Invalid image file."}, 400
 
-    if image.filename == "":
-        return {"success": False, "message": "Empty image"}
-
-    filename = secure_filename(f"{student_id}.jpg")
-
-    save_path = os.path.join("profile_images", filename)
-
-    image.save(save_path)
+    PROFILE_IMAGE_PATH.mkdir(parents=True, exist_ok=True)
+    filename = f"{student_id}.jpg"
+    save_path = PROFILE_IMAGE_PATH / filename
+    if not cv2.imwrite(str(save_path), image):
+        return {"success": False, "message": "Image could not be stored."}, 500
 
     conn = get_db_connection()
-    cursor = conn.cursor()
-
-    cursor.execute("""
-        UPDATE students
-        SET profile_image = ?
-        WHERE student_id = ?
-    """, (filename, student_id))
-
-    conn.commit()
-    conn.close()
+    try:
+        cursor = conn.execute("""
+            UPDATE students
+            SET profile_image = ?
+            WHERE student_id = ?
+        """, (filename, student_id))
+        if cursor.rowcount == 0:
+            return {"success": False, "message": "Student not found."}, 404
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        logger.exception("Profile image update failed")
+        return {"success": False, "message": "Image upload failed."}, 500
+    finally:
+        conn.close()
 
     return {
         "success": True,
         "filename": filename
     }
 
+
 @app.route('/test-train')
+@require_auth("faculty")
 def test_train():
     return train_model_api()
 
 
+@app.route("/health", methods=["GET"])
+def health():
+    conn = None
+    try:
+        conn = get_db_connection()
+        conn.execute("SELECT 1").fetchone()
+    except sqlite3.Error:
+        logger.exception("Health check database query failed")
+        return {"success": False, "status": "unavailable"}, 503
+    finally:
+        if conn is not None:
+            conn.close()
+    return {"success": True, "status": "ok"}
+
+
+@app.errorhandler(413)
+def request_too_large(_error):
+    return {
+        "success": False,
+        "message": "Uploaded request exceeds the 10 MB limit."
+    }, 413
+
+
+@app.errorhandler(Exception)
+def handle_unexpected_error(error):
+    if isinstance(error, HTTPException):
+        return error
+    logger.error(
+        "Unhandled API error",
+        exc_info=(type(error), error, error.__traceback__)
+    )
+    return {
+        "success": False,
+        "message": "An unexpected server error occurred."
+    }, 500
+
+
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    if not os.environ.get("ATTENDIFY_SECRET_KEY"):
+        raise RuntimeError("Set ATTENDIFY_SECRET_KEY before starting Attendify.")
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")), debug=False)
